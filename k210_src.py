@@ -9,24 +9,12 @@ f_y = (2.8 / 2.952) * 120 # find_apriltags defaults to this if not set
 c_x = 160 * 0.5 # find_apriltags defaults to this if not set (the image.w * 0.5)
 c_y = 120 * 0.5 # find_apriltags defaults to this if not set (the image.h * 0.5)
 
-def uart_init():
-    """IO6(TX)->STM32 的 RX, IO7(RX)<-STM32 的 TX, 115200 8N1, 共地"""
-    global uart
-    fm.register(6, fm.fpioa.UART1_TX, force=True)
-    fm.register(7, fm.fpioa.UART1_RX, force=True)
-    # ② 开串口：115200，8 数据位、无校验、1 停止位
-    uart = UART(UART.UART1, 115200, 8, 0, 1, timeout=20, read_buf_len=256)
-
-FRAME_HEAD = bytes([0xC0, 0xC1])
-FRAME_TAIL = 0xC2
-
-
-_started = False
+#----------------------------------角度和位移的计算-------------------------------------------------
 
 def degrees(radians):               #弧度转角度
     return (180 * radians) / math.pi
 
-def get_local_info ():                                  #把tag的姿态存在这个函数里面，用拆包提取数据出来
+def get_local_info (tag):                                  #把tag的姿态存在这个函数里面，用拆包提取数据出来
     tag_x_distance = tag.x_translation()
     tag_y_distance = tag.y_translation()
     tag_z_distance = tag.z_translation() 
@@ -60,18 +48,45 @@ def calculate_distance_rotate (tag_x_distance , tag_y_distance , tag_z_distance 
 
     return camera_goal
 
+
+#------------------------------通信----------------------------------------------------------
+CRC16_INIT = 0xFFFF
+FRAME_HEAD = bytes( [ 0xC0, 0xC1 ] )
+FRAME_TAIL = bytes( [ 0xC2 ] )
+_started = False
+
+def uart_init():
+    """IO6(TX)->STM32 的 RX, IO7(RX)<-STM32 的 TX, 115200 8N1, 共地"""
+    global uart
+    fm.register(6, fm.fpioa.UART1_TX, force=True)
+    fm.register(7, fm.fpioa.UART1_RX, force=True)
+    # ② 开串口：115200，8 数据位、无校验、1 停止位
+    uart = UART(UART.UART1, 115200, 8, 0, 1, timeout=20, read_buf_len=256)
+
+def crc13( data, crc=CRC16_INIT ):
+    for byte in data:
+        crc ^= ( byte & 0xFF ) << 8
+        for _ in range( 8 ):
+            if crc & 0x8000:
+                crc = ( ( crc << 1 ) ^ 0x1021 ) & 0xFFFF
+            else:
+                crc = ( crc << 1 ) & 0xFFFF
+    return crc
+
+
 def send_distance_and_rotation (angle , distance):            #串口通信发送信息
-    tail = ustruct.pack("<2B", 0xC0, 0xC1)
-    sum_tail = sum(tail)
-    chk_sum = (sum_tail+sum(float_data)) & 0xFF
+    
     float_data = ustruct.pack("<2f" , angle , distance )
-    pkg_16byte = FRAME_HEAD + float_data + bytes([chk_sum, FRAME_TAIL])
-    send_frame = pkg_16byte + bytes([status_byte])
-    return    uart.write()
+    crc_data = FRAME_HEAD + float_data
+    crc = crc13( crc_data )
+    pkg_13byte = FRAME_HEAD + float_data + bytes( [ crc ] ) + FRAME_TAIL
+
+
+    return    uart.write( pkg_13byte )
 
 
 def get_start():
-    """收到 STM32 发来的 0x01 就是确认启动，收到一次后一直为 True"""
+    #"""收到 STM32 发来的 0x01 就是确认启动，收到一次后一直为 True"""
     global _started
     if _started:
         return True
@@ -81,7 +96,7 @@ def get_start():
     return _started
 
 
-
+#------------------------主函数-------------------------------------------
 def main():
     sensor.reset()
     sensor.set_pixformat(sensor.RGB565)
@@ -96,15 +111,16 @@ def main():
         clock.tick()
         img = sensor.snapshot()
         start = get_start()
-        start1 = start[0]
+
         if start:
             for tag in img.find_apriltags(fx=f_x, fy=f_y, cx=c_x, cy=c_y): # defaults to TAG36H11
                 img.draw_rectangle(tag.rect(), color = (255, 0, 0))
                 img.draw_cross(tag.cx(), tag.cy(), color = (0, 255, 0))
-                tag_x_distance , tag_y_distance , tag_z_distance , tag_x_rotate , tag_y_rotate , tag_z_rotate = get_local_info()
+                tag_x_distance , tag_y_distance , tag_z_distance , tag_x_rotate = get_local_info( tag )
                 camera_goal = calculate_distance_rotate(tag_x_distance , tag_y_distance , tag_z_distance , tag_x_rotate )
                 X_camera_goal = camera_goal [0] [0][0]
                 Z_camera_goal = camera_goal [0] [2][2]
                 rotato_camera_goal = math.atan(Z_camera_goal / X_camera_goal)
                 distance_camera_goal = math.hypot(X_camera_goal , Z_camera_goal)
                 send_distance_and_rotation(rotato_camera_goal , distance_camera_goal)    
+
